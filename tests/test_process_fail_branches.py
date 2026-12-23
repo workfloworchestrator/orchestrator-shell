@@ -50,7 +50,9 @@ def test_process_fail_branches_marks_process_and_fork_row(process_awaiting_branc
     message = process_fail_branches("worker stopped")
 
     assert not message.startswith("ERROR:")
-    assert "no worker runs a branch" in message
+    assert message.startswith("Retry the process only when no worker runs a branch of it.")
+    assert "No branch ran in a worker at" in message
+    assert "UTC, when the command checked." in message
     changed_process = stored(ProcessTable, process.process_id)
     assert changed_process.last_status == ProcessStatus.FAILED
     assert changed_process.failed_reason == "worker stopped"

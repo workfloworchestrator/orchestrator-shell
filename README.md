@@ -80,8 +80,9 @@ changes nothing when the
 latest parallel step of the process does not have the status `waiting`. It
 accepts an optional `--reason`.
 
-Make sure that no worker runs a branch of the process between the command and
-the retry. A branch does not stop when its process becomes `failed`.
+The command tells the time at which it found no running branch. Retry the
+process only when no worker has started a branch of the process since then. A
+branch does not stop when its process becomes `failed`.
 
 
 ### Configuration

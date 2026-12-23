@@ -328,11 +328,12 @@ def process_fail_branches(reason: str = DEFAULT_FAIL_BRANCHES_REASON, *, termina
         process.last_status = ProcessStatus.FAILED
         process.failed_reason = reason
 
+    checked = f"{datetime.now(UTC):%H:%M:%S} UTC"
     return (
-        ended
+        ended + "Retry the process only when no worker runs a branch of it. "
+        "A branch does not stop when its process becomes failed. "
+        f"No branch ran in a worker at {checked}, when the command checked.\n"
         + f"Process {process.process_id} is marked as failed. Retry the process to continue it. "
         + "A branch is complete when its last row is its Done row. The complete branches do not run again. "
-        + "The other branches start again at their first step.\n"
-        + "WARNING: Make sure that no worker runs a branch of this process. "
-        + "A branch does not stop when its process becomes failed."
+        + "The other branches start again at their first step."
     )
