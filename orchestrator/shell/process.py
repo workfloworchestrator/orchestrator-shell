@@ -12,6 +12,7 @@
 # limitations under the License.
 
 import re
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -129,23 +130,46 @@ AWAITING_BRANCHES = "awaiting_branches"
 # The column `failed_reason` of a process has this length in the schema of the core.
 FAILED_REASON_LENGTH = ProcessTable.failed_reason.type.length
 
-# A worker that runs a branch holds this lock, on a connection of its own, for as long as the branch runs.
-BRANCH_RUNNING = text(
-    "SELECT count(*) FROM pg_locks"
-    " WHERE locktype = 'advisory' AND granted"
-    " AND classid::bigint = (hashtextextended(:key, 0) >> 32) & 4294967295"
-    " AND objid::bigint = hashtextextended(:key, 0) & 4294967295"
+# A worker that runs a branch holds the advisory lock of that branch on a connection of its own.
+BRANCH_LOCK_HOLDER = text(
+    "SELECT a.pid, a.client_addr, a.backend_start"
+    " FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid"
+    " WHERE l.locktype = 'advisory' AND l.granted"
+    " AND l.classid::bigint = (hashtextextended(:key, 0) >> 32) & 4294967295"
+    " AND l.objid::bigint = hashtextextended(:key, 0) & 4294967295"
+    " LIMIT 1"
 )
 
+Holder = tuple[int, str, datetime]
 
-def branch_runs(fork_step_id: UUID, branch_index: int) -> bool:
-    """Return whether a worker holds the lock of the branch with `branch_index` of the fork row `fork_step_id`.
 
-    The text that the lock is derived from is defined by orchestrator-core, in
+def branch_lock_holder(fork_step_id: UUID, branch_index: int) -> Holder | None:
+    """Return the database session that holds the lock of the branch, or `None` when no session holds it.
+
+    The session is given as its process id, the address of its client, and the time that it started. The text that
+    the lock is derived from is defined by orchestrator-core, in
     `orchestrator.core.beta.parallel.lock.branch_lock_key`.
     """
     key = f"orchestrator.parallel.branch:{fork_step_id}:{branch_index}"
-    return bool(db.session.scalar(BRANCH_RUNNING, {"key": key}))
+    row = db.session.execute(BRANCH_LOCK_HOLDER, {"key": key}).first()
+    if row is None:
+        return None
+    return row.pid, str(row.client_addr or "this machine"), row.backend_start
+
+
+def _running_branches_message(running: list[tuple[int, Holder]]) -> str:
+    """Return the refusal for the branches in `running`, each with the session that holds its lock."""
+    lines = [
+        f"branch {index} of this parallel step runs in a worker now: database session {pid} from {address}, "
+        f"started at {started} UTC"
+        for index, (pid, address, started) in running
+    ]
+    sessions = ", ".join(str(pid) for _, (pid, _, _) in running)
+    return (
+        "ERROR: " + "\n".join(lines) + ". Stop that worker first. "
+        "When that worker is gone and its session stays, end the session: "
+        f"SELECT pg_terminate_backend({sessions});"
+    )
 
 
 def _latest_fork_row_of_last_step(process: ProcessTable, main_log_only: Any) -> Any:  # noqa: ANN401
@@ -222,10 +246,13 @@ def process_fail_branches(reason: str = DEFAULT_FAIL_BRANCHES_REASON) -> str:
         fork_row = db.session.scalars(
             select(ProcessStepTable).where(ProcessStepTable.step_id == latest.step_id).with_for_update(key_share=True)
         ).one()
-        running = [index for index in range(latest.branch_count or 0) if branch_runs(fork_row.step_id, index)]
+        running = [
+            (index, holder)
+            for index in range(latest.branch_count or 0)
+            if (holder := branch_lock_holder(fork_row.step_id, index)) is not None
+        ]
         if running:
-            branches = ", ".join(map(str, running))
-            return f"ERROR: branch {branches} of this parallel step runs in a worker now. Stop that worker first."
+            return _running_branches_message(running)
 
         # Read the process again under a lock: it can have changed since the operator listed the processes.
         db.session.refresh(process, with_for_update={"key_share": True})

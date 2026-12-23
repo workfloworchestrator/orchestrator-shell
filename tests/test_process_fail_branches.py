@@ -186,6 +186,7 @@ def test_process_fail_branches_refuses_while_a_branch_runs(process_awaiting_bran
     worker = db.engine.connect()
     worker.execute(text("SELECT pg_advisory_lock(hashtextextended(:key, 0))"), {"key": branch_lock_name(fork, 2)})
     worker.commit()
+    session = worker.exec_driver_sql("SELECT pg_backend_pid()").scalar()
 
     try:
         message = process_fail_branches("worker stopped")
@@ -195,6 +196,8 @@ def test_process_fail_branches_refuses_while_a_branch_runs(process_awaiting_bran
 
     assert message.startswith("ERROR:")
     assert "branch 2" in message
+    assert f"database session {session}" in message
+    assert f"pg_terminate_backend({session})" in message
     assert stored(ProcessTable, process.process_id).last_status == "awaiting_branches"
     assert stored(ProcessStepTable, fork.step_id).status == "waiting"
 
