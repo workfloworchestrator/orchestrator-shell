@@ -15,7 +15,7 @@ import re
 
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db, transactional
 from orchestrator.core.workflow import ProcessStatus, StepStatus
-from sqlalchemy import select
+from sqlalchemy import inspect, select, text
 from structlog import get_logger
 from tabulate import tabulate
 
@@ -120,3 +120,53 @@ def process_leapfrog() -> str:
         state.selected_process.last_status = ProcessStatus.FAILED
 
         return f"Process {state.selected_process.process_id} has been leapfrogged, please retry the process."
+
+
+DEFAULT_FAIL_REASON = "The process waited for branches that did not finish"
+AWAITING_BRANCHES = "awaiting_branches"
+
+
+def process_fail(reason: str = DEFAULT_FAIL_REASON) -> str:
+    """Implementation of the 'process fail' subcommand.
+
+    Mark a process that waits for the branches of a parallel step as failed, so that a retry runs the branches that
+    did not finish. The branches that are complete do not run again. The operator retries the process afterwards.
+
+    The stable orchestrator-core has no column for a fork row in its model, but the database of an application with
+    parallel steps has that column. Thus the fork row is found through the schema of the database.
+
+    Return the text for the operator. The text starts with "ERROR:" when nothing changed.
+    """
+    process = state.selected_process
+    if process.last_status != AWAITING_BRANCHES:
+        return f"ERROR: the process does not wait for branches, its status is {process.last_status}"
+
+    columns = {column["name"] for column in inspect(db.engine).get_columns(ProcessStepTable.__tablename__)}
+    if "branch_kind" not in columns:
+        return "ERROR: this database has no parallel steps"
+
+    with transactional(db, logger):
+        fork_row = db.session.scalars(
+            select(ProcessStepTable)
+            .where(ProcessStepTable.process_id == process.process_id, text("branch_kind IS NOT NULL"))
+            .order_by(ProcessStepTable.completed_at.desc())
+            .limit(1)
+        ).first()
+        if fork_row is None:
+            return "ERROR: the process has no parallel step"
+        if fork_row.status != StepStatus.WAITING:
+            return f"ERROR: the latest parallel step of the process has the status {fork_row.status}, not waiting"
+
+        # A retry takes over the branches of a failed fork row that are complete, and runs the other branches.
+        fork_row.status = StepStatus.FAILED
+        fork_row.state = fork_row.state | {"error": reason}
+
+        process.last_status = ProcessStatus.FAILED
+        process.failed_reason = reason
+
+    return (
+        f"Process {process.process_id} is marked as failed. Retry the process to continue it. "
+        "The branches that are complete do not run again. The other branches start again at their first step.\n"
+        "WARNING: Make sure that no worker runs a branch of this process. "
+        "A branch does not stop when its process becomes failed."
+    )
