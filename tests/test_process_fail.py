@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 from orchestrator.core.db import ProcessStepTable, ProcessTable, WorkflowTable, db
 from orchestrator.core.workflow import ProcessStatus
+from sqlalchemy import text
 
 from orchestrator.shell.process import DEFAULT_FAIL_REASON, process_fail
 from orchestrator.shell.state import state
@@ -125,3 +126,30 @@ def test_process_fail_with_the_default_reason(process_awaiting_branches: Awaited
 
     assert stored(ProcessTable, process.process_id).failed_reason == DEFAULT_FAIL_REASON
     assert stored(ProcessStepTable, fork.step_id).state == {"port_id": 1, "error": DEFAULT_FAIL_REASON}
+
+
+def test_process_fail_marks_the_fork_row_of_the_main_log(process_awaiting_branches: AwaitedProcess) -> None:
+    process, fork, _ = process_awaiting_branches
+    nested = add_fork_row(process, status="waiting", minutes_earlier=-5)
+    db.session.execute(
+        text("INSERT INTO process_step_relations (parent_step_id, child_step_id) VALUES (:parent, :child)"),
+        {"parent": fork.step_id, "child": nested.step_id},
+    )
+    db.session.commit()
+
+    process_fail("worker stopped")
+
+    assert stored(ProcessStepTable, fork.step_id).status == "failed"
+    assert stored(ProcessStepTable, nested.step_id).status == "waiting"
+
+
+def test_process_fail_reads_the_status_again(process_awaiting_branches: AwaitedProcess) -> None:
+    process, fork, _ = process_awaiting_branches
+    db.session.execute(text("UPDATE processes SET last_status = 'aborted' WHERE pid = :id"), {"id": process.process_id})
+    db.session.commit()
+
+    message = process_fail("worker stopped")
+
+    assert message.startswith("ERROR:")
+    assert stored(ProcessTable, process.process_id).last_status == "aborted"
+    assert stored(ProcessStepTable, fork.step_id).status == "waiting"

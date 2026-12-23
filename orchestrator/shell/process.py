@@ -15,7 +15,7 @@ import re
 
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db, transactional
 from orchestrator.core.workflow import ProcessStatus, StepStatus
-from sqlalchemy import inspect, select, text
+from sqlalchemy import inspect, select, text, true
 from structlog import get_logger
 from tabulate import tabulate
 
@@ -138,17 +138,28 @@ def process_fail(reason: str = DEFAULT_FAIL_REASON) -> str:
     Return the text for the operator. The text starts with "ERROR:" when nothing changed.
     """
     process = state.selected_process
-    if process.last_status != AWAITING_BRANCHES:
-        return f"ERROR: the process does not wait for branches, its status is {process.last_status}"
-
-    columns = {column["name"] for column in inspect(db.engine).get_columns(ProcessStepTable.__tablename__)}
+    schema = inspect(db.engine)
+    columns = {column["name"] for column in schema.get_columns(ProcessStepTable.__tablename__)}
     if "branch_kind" not in columns:
         return "ERROR: this database has no parallel steps"
 
+    # A step of a branch can be a fork row too, when parallel steps are nested. The process waits for a fork row of
+    # the main log only, which has no parent row.
+    main_log_only = (
+        text("NOT EXISTS (SELECT 1 FROM process_step_relations r WHERE r.child_step_id = process_steps.stepid)")
+        if schema.has_table("process_step_relations")
+        else true()
+    )
+
     with transactional(db, logger):
+        # Read and lock the process again: it can have changed since the operator listed the processes.
+        db.session.refresh(process, with_for_update=True)
+        if process.last_status != AWAITING_BRANCHES:
+            return f"ERROR: the process does not wait for branches, its status is {process.last_status}"
+
         fork_row = db.session.scalars(
             select(ProcessStepTable)
-            .where(ProcessStepTable.process_id == process.process_id, text("branch_kind IS NOT NULL"))
+            .where(ProcessStepTable.process_id == process.process_id, text("branch_kind IS NOT NULL"), main_log_only)
             .order_by(ProcessStepTable.completed_at.desc())
             .limit(1)
         ).first()

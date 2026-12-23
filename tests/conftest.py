@@ -52,6 +52,9 @@ def database() -> Iterator[None]:
     command.upgrade(config, "heads")
     init_database(app_settings)
     db.session.execute(text("ALTER TABLE process_steps ADD COLUMN IF NOT EXISTS branch_kind VARCHAR(50)"))
+    db.session.execute(
+        text("CREATE TABLE IF NOT EXISTS process_step_relations (parent_step_id UUID, child_step_id UUID)")
+    )
     db.session.commit()
     yield
 
