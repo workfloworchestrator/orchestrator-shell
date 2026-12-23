@@ -72,8 +72,10 @@ retry of the process continues it. Use it when a worker stopped during a
 branch of a parallel step and the process does not continue. The retry runs
 only the branches that are not complete. The subcommand refuses to change the
 process while a branch still runs in a worker. It then names the branches and the
-database sessions that hold their locks. When that worker is gone and its session
-stays, end the session with the statement that the command shows. The subcommand
+database sessions that hold their locks, with the age of each session. When that
+worker is gone and its session stays, use `--terminate-sessions`. The command
+then ends only the sessions that hold the lock of a branch of this parallel step,
+and it marks the process after they released their locks. The subcommand
 changes nothing when the
 latest parallel step of the process does not have the status `waiting`. It
 accepts an optional `--reason`.

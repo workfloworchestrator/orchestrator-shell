@@ -15,11 +15,13 @@
 from typing import TypeVar
 from uuid import UUID, uuid4
 
+import pytest
 from orchestrator.core.db import ProcessStepTable, ProcessTable, WorkflowTable, db
 from orchestrator.core.workflow import ProcessStatus
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
-from orchestrator.shell.process import DEFAULT_FAIL_BRANCHES_REASON, process_fail_branches
+from orchestrator.shell.process import DEFAULT_FAIL_BRANCHES_REASON, _ago, process_fail_branches
 from orchestrator.shell.state import state
 from tests.conftest import (
     FORK_NAME,
@@ -197,7 +199,9 @@ def test_process_fail_branches_refuses_while_a_branch_runs(process_awaiting_bran
     assert message.startswith("ERROR:")
     assert "branch 2" in message
     assert f"database session {session}" in message
-    assert f"pg_terminate_backend({session})" in message
+    assert "started less than a minute ago" in message
+    assert "--terminate-sessions" in message
+    assert message.rstrip().endswith(f"process id {session}.")
     assert stored(ProcessTable, process.process_id).last_status == "awaiting_branches"
     assert stored(ProcessStepTable, fork.step_id).status == "waiting"
 
@@ -234,3 +238,55 @@ def test_process_fail_branches_on_a_database_without_the_relations_table(
     assert not message.startswith("ERROR:")
     assert stored(ProcessTable, process.process_id).last_status == ProcessStatus.FAILED
     assert stored(ProcessStepTable, fork.step_id).status == "failed"
+
+
+def test_process_fail_branches_terminates_the_sessions_of_the_branches(
+    process_awaiting_branches: AwaitedProcess,
+) -> None:
+    process, fork, _ = process_awaiting_branches
+    worker = db.engine.connect()
+    worker.execute(text("SELECT pg_advisory_lock(hashtextextended(:key, 0))"), {"key": branch_lock_name(fork, 0)})
+    worker.commit()
+
+    message = process_fail_branches("worker stopped", terminate_sessions=True)
+
+    assert "The command ended database session" in message
+    assert stored(ProcessTable, process.process_id).last_status == ProcessStatus.FAILED
+    assert stored(ProcessStepTable, fork.step_id).status == "failed"
+    with pytest.raises(DBAPIError):
+        worker.execute(text("SELECT 1"))
+    worker.close()
+
+
+def test_process_fail_branches_names_the_age_of_a_session(process_awaiting_branches: AwaitedProcess) -> None:
+    _, fork, _ = process_awaiting_branches
+    worker = db.engine.connect()
+    worker.execute(text("SELECT pg_advisory_lock(hashtextextended(:key, 0))"), {"key": branch_lock_name(fork, 1)})
+    worker.commit()
+    worker.exec_driver_sql("SELECT pg_sleep(0.2)")
+    worker.commit()
+
+    try:
+        message = process_fail_branches("worker stopped")
+    finally:
+        worker.execute(text("SELECT pg_advisory_unlock_all()"))
+        worker.close()
+
+    assert "started less than a minute ago (" in message
+    assert "UTC)" in message
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        pytest.param(0, "less than a minute ago", id="new"),
+        pytest.param(59, "less than a minute ago", id="seconds_only"),
+        pytest.param(60, "1 minute ago", id="one_minute"),
+        pytest.param(1293, "21 minutes ago", id="minutes"),
+        pytest.param(3661, "1 hour 1 minute ago", id="hours_and_minutes"),
+        pytest.param(86400, "1 day ago", id="one_day"),
+        pytest.param(90061, "1 day 1 hour ago", id="days_and_hours"),
+    ],
+)
+def test_ago(seconds: int, expected: str) -> None:
+    assert _ago(seconds) == expected

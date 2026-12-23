@@ -16,6 +16,7 @@ from argparse import Namespace
 
 import pytest
 from orchestrator.core.db import db
+from sqlalchemy import text
 
 from orchestrator.shell.main import OrchestratorShell
 from orchestrator.shell.state import state
@@ -38,9 +39,9 @@ class Printed:
         self.warnings.append(text)
 
 
-def run_subcommand(shell: Printed, reason: str | None) -> None:
+def run_subcommand(shell: Printed, reason: str | None, *, terminate_sessions: bool = False) -> None:
     """Run the subcommand on `shell`, which stands in for a running shell."""
-    OrchestratorShell.process_fail_branches(shell, Namespace(reason=reason))  # ty: ignore[invalid-argument-type]
+    OrchestratorShell.process_fail_branches(shell, Namespace(reason=reason, terminate_sessions=terminate_sessions))  # ty: ignore[invalid-argument-type]
 
 
 def test_fail_branches_without_a_selected_process() -> None:
@@ -77,3 +78,21 @@ def test_fail_branches_prints_the_result() -> None:
     assert "Retry the process" in shell.output[0]
     db.session.expire_all()
     assert state.selected_process.failed_reason == "worker stopped"
+
+
+@pytest.mark.usefixtures("process_awaiting_branches")
+def test_fail_branches_terminates_the_sessions_when_the_flag_is_set() -> None:
+    shell = Printed()
+    fork_step_id = db.session.scalar(text("SELECT stepid FROM process_steps WHERE branch_kind IS NOT NULL"))
+    worker = db.engine.connect()
+    worker.execute(
+        text("SELECT pg_advisory_lock(hashtextextended(:key, 0))"),
+        {"key": f"orchestrator.parallel.branch:{fork_step_id}:1"},
+    )
+    worker.commit()
+
+    run_subcommand(shell, None, terminate_sessions=True)
+
+    assert shell.warnings == []
+    assert "The command ended database session" in shell.output[0]
+    worker.close()

@@ -355,7 +355,9 @@ class OrchestratorShell(Cmd):
         if state.process_index is None:
             self.pwarning("first select a process")
             return
-        result = orchestrator.shell.process.process_fail_branches(args.reason or DEFAULT_FAIL_BRANCHES_REASON)
+        result = orchestrator.shell.process.process_fail_branches(
+            args.reason or DEFAULT_FAIL_BRANCHES_REASON, terminate_sessions=args.terminate_sessions
+        )
         if result.startswith("ERROR:"):
             self.pwarning(result)
         else:
@@ -384,7 +386,14 @@ class OrchestratorShell(Cmd):
         "fail-branches", help="mark a process that waits for its branches as failed, so that a retry continues it"
     )
     process_fail_branches_parser.add_argument(
-        "--reason", type=str, help="the reason of the failure; the default names the cause"
+        "--reason",
+        type=str,
+        help="the reason of the failure; the default is: the process waited for branches that did not finish",
+    )
+    process_fail_branches_parser.add_argument(
+        "--terminate-sessions",
+        action="store_true",
+        help="end the database sessions that hold the lock of a branch, when their workers are gone",
     )
     process_fail_branches_parser.set_defaults(func=process_fail_branches)
 
