@@ -23,7 +23,7 @@ import orchestrator.shell.process
 import orchestrator.shell.product_block
 import orchestrator.shell.resource_type
 import orchestrator.shell.subscripition
-from orchestrator.shell.process import DEFAULT_FAIL_REASON
+from orchestrator.shell.process import DEFAULT_FAIL_BRANCHES_REASON
 from orchestrator.shell.settings import settings
 from orchestrator.shell.state import state
 
@@ -350,12 +350,12 @@ class OrchestratorShell(Cmd):
             return
         self.poutput(orchestrator.shell.process.process_leapfrog())
 
-    def process_fail(self, args: Namespace) -> None:
-        """Fail subcommand of process command."""
+    def process_fail_branches(self, args: Namespace) -> None:
+        """Fail-branches subcommand of process command."""
         if state.process_index is None:
             self.pwarning("first select a process")
             return
-        result = orchestrator.shell.process.process_fail(args.reason or DEFAULT_FAIL_REASON)
+        result = orchestrator.shell.process.process_fail_branches(args.reason or DEFAULT_FAIL_BRANCHES_REASON)
         if result.startswith("ERROR:"):
             self.pwarning(result)
         else:
@@ -380,13 +380,13 @@ class OrchestratorShell(Cmd):
         "leapfrog", help="leapfrog a failed process forward by one step"
     )
     process_leapfrog_parser.set_defaults(func=process_leapfrog)
-    process_fail_parser = process_subparser.add_parser(
-        "fail", help="mark a process that waits for its branches as failed, so that a retry continues it"
+    process_fail_branches_parser = process_subparser.add_parser(
+        "fail-branches", help="mark a process that waits for its branches as failed, so that a retry continues it"
     )
-    process_fail_parser.add_argument(
+    process_fail_branches_parser.add_argument(
         "--reason", type=str, help="the reason of the failure; the default names the cause"
     )
-    process_fail_parser.set_defaults(func=process_fail)
+    process_fail_branches_parser.set_defaults(func=process_fail_branches)
 
     # process command
     @with_argparser(process_parser)

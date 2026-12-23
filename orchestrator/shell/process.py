@@ -12,10 +12,12 @@
 # limitations under the License.
 
 import re
+from typing import Any
+from uuid import UUID
 
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db, transactional
 from orchestrator.core.workflow import ProcessStatus, StepStatus
-from sqlalchemy import inspect, select, text, true
+from sqlalchemy import inspect, literal_column, select, text, true
 from structlog import get_logger
 from tabulate import tabulate
 
@@ -122,15 +124,71 @@ def process_leapfrog() -> str:
         return f"Process {state.selected_process.process_id} has been leapfrogged, please retry the process."
 
 
-DEFAULT_FAIL_REASON = "The process waited for branches that did not finish"
+DEFAULT_FAIL_BRANCHES_REASON = "The process waited for branches that did not finish"
 AWAITING_BRANCHES = "awaiting_branches"
+# The column `failed_reason` of a process has this length in the schema of the core.
+FAILED_REASON_LENGTH = ProcessTable.failed_reason.type.length
+
+# A worker that runs a branch holds this lock, on a connection of its own, for as long as the branch runs.
+BRANCH_RUNNING = text(
+    "SELECT count(*) FROM pg_locks"
+    " WHERE locktype = 'advisory' AND granted"
+    " AND classid::bigint = (hashtextextended(:key, 0) >> 32) & 4294967295"
+    " AND objid::bigint = hashtextextended(:key, 0) & 4294967295"
+)
 
 
-def process_fail(reason: str = DEFAULT_FAIL_REASON) -> str:
-    """Implementation of the 'process fail' subcommand.
+def branch_runs(fork_step_id: UUID, branch_index: int) -> bool:
+    """Return whether a worker holds the lock of the branch with `branch_index` of the fork row `fork_step_id`.
+
+    The text that the lock is derived from is defined by orchestrator-core, in
+    `orchestrator.core.beta.parallel.lock.branch_lock_key`.
+    """
+    key = f"orchestrator.parallel.branch:{fork_step_id}:{branch_index}"
+    return bool(db.session.scalar(BRANCH_RUNNING, {"key": key}))
+
+
+def _latest_fork_row_of_last_step(process: ProcessTable, main_log_only: Any) -> Any:  # noqa: ANN401
+    """Return the latest row in the main log of the step where the process stopped, with two extra columns.
+
+    The extra columns are `is_fork` and `branch_count`. They are not in the model of the stable orchestrator-core.
+    """
+    return db.session.execute(
+        select(
+            ProcessStepTable.step_id,
+            ProcessStepTable.name,
+            ProcessStepTable.status,
+            literal_column("(branch_kind IS NOT NULL)").label("is_fork"),
+            literal_column("branch_count").label("branch_count"),
+        )
+        .where(
+            ProcessStepTable.process_id == process.process_id,
+            ProcessStepTable.name == process.last_step,
+            main_log_only,
+        )
+        .order_by(ProcessStepTable.completed_at.desc())
+        .limit(1)
+    ).one_or_none()
+
+
+def _refusal_of(latest: Any) -> str | None:  # noqa: ANN401
+    """Return why the command must not mark `latest`, or `None` when it may.
+
+    The command marks the row only when the process stopped at a parallel step that waits for its branches.
+    """
+    if not latest.is_fork:
+        return f"ERROR: the latest step of the process is {latest.name}, which is not a parallel step"
+    if latest.status != StepStatus.WAITING:
+        return f"ERROR: the latest parallel step of the process has the status {latest.status}, not waiting"
+    return None
+
+
+def process_fail_branches(reason: str = DEFAULT_FAIL_BRANCHES_REASON) -> str:
+    """Implementation of the 'process fail-branches' subcommand.
 
     Mark a process that waits for the branches of a parallel step as failed, so that a retry runs the branches that
-    did not finish. The branches that are complete do not run again. The operator retries the process afterwards.
+    did not finish. A branch is complete when its last row is its Done row. The complete branches do not run again.
+    The operator retries the process afterwards.
 
     The stable orchestrator-core has no column for a fork row in its model, but the database of an application with
     parallel steps has that column. Thus the fork row is found through the schema of the database.
@@ -143,32 +201,40 @@ def process_fail(reason: str = DEFAULT_FAIL_REASON) -> str:
     if "branch_kind" not in columns:
         return "ERROR: this database has no parallel steps"
 
-    # A step of a branch can be a fork row too, when parallel steps are nested. The process waits for a fork row of
-    # the main log only, which has no parent row.
+    # A step of a branch can be a fork row too, when parallel steps are nested. The main log of the process has the
+    # rows that have no parent row.
     main_log_only = (
         text("NOT EXISTS (SELECT 1 FROM process_step_relations r WHERE r.child_step_id = process_steps.stepid)")
         if schema.has_table("process_step_relations")
         else true()
     )
+    reason = reason[:FAILED_REASON_LENGTH]
 
     with transactional(db, logger):
-        # Read and lock the process again: it can have changed since the operator listed the processes.
-        db.session.refresh(process, with_for_update=True)
+        latest = _latest_fork_row_of_last_step(process, main_log_only)
+        if latest is None:
+            return f"ERROR: the process has no parallel step with the name {process.last_step}"
+        if refusal := _refusal_of(latest):
+            return refusal
+
+        # Lock the fork row first and the process row after it, as the core does, so that a branch that finishes at
+        # the same time does not deadlock with this transaction.
+        fork_row = db.session.scalars(
+            select(ProcessStepTable).where(ProcessStepTable.step_id == latest.step_id).with_for_update(key_share=True)
+        ).one()
+        running = [index for index in range(latest.branch_count or 0) if branch_runs(fork_row.step_id, index)]
+        if running:
+            branches = ", ".join(map(str, running))
+            return f"ERROR: branch {branches} of this parallel step runs in a worker now. Stop that worker first."
+
+        # Read the process again under a lock: it can have changed since the operator listed the processes.
+        db.session.refresh(process, with_for_update={"key_share": True})
         if process.last_status != AWAITING_BRANCHES:
             return f"ERROR: the process does not wait for branches, its status is {process.last_status}"
+        if fork_row.name != process.last_step:
+            return f"ERROR: the process stopped at {process.last_step}, not at {fork_row.name}"
 
-        fork_row = db.session.scalars(
-            select(ProcessStepTable)
-            .where(ProcessStepTable.process_id == process.process_id, text("branch_kind IS NOT NULL"), main_log_only)
-            .order_by(ProcessStepTable.completed_at.desc())
-            .limit(1)
-        ).first()
-        if fork_row is None:
-            return "ERROR: the process has no parallel step"
-        if fork_row.status != StepStatus.WAITING:
-            return f"ERROR: the latest parallel step of the process has the status {fork_row.status}, not waiting"
-
-        # A retry takes over the branches of a failed fork row that are complete, and runs the other branches.
+        # A retry takes over the branches of a failed fork row that are complete, and runs the other branches again.
         fork_row.status = StepStatus.FAILED
         fork_row.state = fork_row.state | {"error": reason}
 
@@ -177,7 +243,8 @@ def process_fail(reason: str = DEFAULT_FAIL_REASON) -> str:
 
     return (
         f"Process {process.process_id} is marked as failed. Retry the process to continue it. "
-        "The branches that are complete do not run again. The other branches start again at their first step.\n"
+        "A branch is complete when its last row is its Done row. The complete branches do not run again. "
+        "The other branches start again at their first step.\n"
         "WARNING: Make sure that no worker runs a branch of this process. "
         "A branch does not stop when its process becomes failed."
     )

@@ -13,7 +13,8 @@
 """A Postgres database with the schema of orchestrator-core for the tests.
 
 The address of the database comes from ``TEST_DATABASE_URI``. The stable orchestrator-core has no column for a fork
-row in its model. The database of an application with parallel steps has that column, so the tests add it.
+row in its model. The database of an application with parallel steps has that column, the table of the relations
+between a fork row and the rows of its branches, and the lock of a branch. The tests add the first two.
 """
 
 import os
@@ -32,10 +33,16 @@ from sqlalchemy import text
 from orchestrator.shell.state import state
 
 DEFAULT_DATABASE_URI = "postgresql+psycopg://postgres:postgres@localhost:5432/postgres"
-
 FORK_NAME = "Update related subscriptions"
-AwaitedProcess = tuple[ProcessTable, ProcessStepTable, ProcessStepTable]
+OTHER_STEP_NAME = "Update IMS circuits and NSO service models"
 WORKFLOW_ID = uuid4()
+AwaitedProcess = tuple[ProcessTable, ProcessStepTable, ProcessStepTable]
+
+MAKE_FORK_TABLE = (
+    "ALTER TABLE process_steps ADD COLUMN IF NOT EXISTS branch_kind VARCHAR(50), "
+    "ADD COLUMN IF NOT EXISTS branch_count INTEGER"
+)
+MAKE_RELATIONS_TABLE = "CREATE TABLE IF NOT EXISTS process_step_relations (parent_step_id UUID, child_step_id UUID)"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -51,10 +58,8 @@ def database() -> Iterator[None]:
     config.set_main_option("version_locations", str(migrations / "versions" / "schema"))
     command.upgrade(config, "heads")
     init_database(app_settings)
-    db.session.execute(text("ALTER TABLE process_steps ADD COLUMN IF NOT EXISTS branch_kind VARCHAR(50)"))
-    db.session.execute(
-        text("CREATE TABLE IF NOT EXISTS process_step_relations (parent_step_id UUID, child_step_id UUID)")
-    )
+    db.session.execute(text(MAKE_FORK_TABLE))
+    db.session.execute(text(MAKE_RELATIONS_TABLE))
     db.session.commit()
     yield
 
@@ -63,18 +68,20 @@ def database() -> Iterator[None]:
 def empty_tables() -> Iterator[None]:
     """Remove the rows of the core tables before and after each test."""
     db.session.execute(text("TRUNCATE processes, process_steps, workflows CASCADE"))
+    db.session.execute(text("TRUNCATE process_step_relations"))
     db.session.commit()
     yield
     db.session.rollback()
     db.session.execute(text("TRUNCATE processes, process_steps, workflows CASCADE"))
+    db.session.execute(text("TRUNCATE process_step_relations"))
     db.session.commit()
 
 
 @pytest.fixture
-def process_awaiting_branches() -> Iterator[tuple[ProcessTable, ProcessStepTable, ProcessStepTable]]:
-    """Make a process that waits for one fork row, with one finished branch.
+def process_awaiting_branches() -> Iterator[AwaitedProcess]:
+    """Make a process that waits for one fork row with three branches, of which one is finished.
 
-    Yields the process, the fork row and the row of the branch.
+    Yields the process, the fork row and the row of the finished branch.
     """
     db.session.add(
         WorkflowTable(workflow_id=WORKFLOW_ID, name="modify_service_port_move", target="modify", description="test")
@@ -90,8 +97,10 @@ def process_awaiting_branches() -> Iterator[tuple[ProcessTable, ProcessStepTable
     )
     db.session.add_all([process, fork, branch])
     db.session.flush()
+    make_fork_row(fork, branch_count=3)
     db.session.execute(
-        text("UPDATE process_steps SET branch_kind = 'map_parallel' WHERE stepid = :id"), {"id": fork.step_id}
+        text("INSERT INTO process_step_relations (parent_step_id, child_step_id) VALUES (:parent, :child)"),
+        {"parent": fork.step_id, "child": branch.step_id},
     )
     db.session.commit()
     state.processes = [process]
@@ -101,20 +110,30 @@ def process_awaiting_branches() -> Iterator[tuple[ProcessTable, ProcessStepTable
     state.process_index = None
 
 
-def add_fork_row(process: ProcessTable, *, status: str, minutes_earlier: int) -> ProcessStepTable:
-    """Add a fork row to ``process`` that completed some minutes before the fork row of the fixture."""
-    fork = ProcessStepTable(
-        step_id=uuid4(),
-        process_id=process.process_id,
-        name="Update IMS circuits and NSO service models",
-        status=status,
-        state={},
+def make_fork_row(fork: ProcessStepTable, *, branch_count: int) -> None:
+    """Make `fork` a fork row with `branch_count` branches, as a database with parallel steps has it."""
+    db.session.execute(
+        text("UPDATE process_steps SET branch_kind = 'map_parallel', branch_count = :count WHERE stepid = :id"),
+        {"count": branch_count, "id": fork.step_id},
     )
+
+
+def add_fork_row(
+    process: ProcessTable, *, status: str, minutes_earlier: int, name: str = OTHER_STEP_NAME
+) -> ProcessStepTable:
+    """Add a fork row to `process`, completed minutes before the fork row of the fixture."""
+    fork = ProcessStepTable(step_id=uuid4(), process_id=process.process_id, name=name, status=status, state={})
     db.session.add(fork)
     db.session.flush()
+    make_fork_row(fork, branch_count=2)
     db.session.execute(
-        text("UPDATE process_steps SET branch_kind = 'parallel', completed_at = :at WHERE stepid = :id"),
+        text("UPDATE process_steps SET completed_at = :at WHERE stepid = :id"),
         {"at": datetime.now(UTC) - timedelta(minutes=minutes_earlier), "id": fork.step_id},
     )
     db.session.commit()
     return fork
+
+
+def branch_lock_name(fork: ProcessStepTable, branch_index: int) -> str:
+    """Return the text that the advisory lock of a branch is derived from, as orchestrator-core 5.8 defines it."""
+    return f"orchestrator.parallel.branch:{fork.step_id}:{branch_index}"

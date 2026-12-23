@@ -66,12 +66,18 @@ blocks and therewith through subscriptions. The `process` command can be
 used to list and search for processes, and has a `leapfrog` subcommand to
 force a failed process forward by one step.
 
-The `process` command also has a `fail` subcommand. It marks a process with
-the status `awaiting_branches` as `failed`, so that a retry of the process
-continues it. Use it when a worker stopped during a branch of a parallel step
-and the process does not continue. The retry runs only the branches that are
-not complete. Make sure that no worker runs a branch of the process when you
-use this subcommand. The subcommand accepts an optional `--reason`.
+The `process` command also has a `fail-branches` subcommand. It
+marks a process with the status `awaiting_branches` as `failed`, so that a
+retry of the process continues it. Use it when a worker stopped during a
+branch of a parallel step and the process does not continue. The retry runs
+only the branches that are not complete. The subcommand refuses to change the
+process while a branch still runs in a worker, and it changes nothing when the
+latest parallel step of the process does not have the status `waiting`. It
+accepts an optional `--reason`.
+
+Make sure that no worker runs a branch of the process between the command and
+the retry. A branch does not stop when its process becomes `failed`.
+
 
 ### Configuration
 
